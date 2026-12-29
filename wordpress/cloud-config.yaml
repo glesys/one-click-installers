@@ -31,8 +31,8 @@ write_files:
             ServerName {{params.hostname}}
             ServerAlias {{#params.hostnames}}{{name}} {{/params.hostnames}}
 
-            DocumentRoot /home/{{users.0.username}}/web/public
-                    <Directory /home/{{users.0.username}}/web/public>
+            DocumentRoot /var/www/wordpress/public
+                    <Directory /var/www/wordpress/public>
                             Options -Indexes +FollowSymLinks +MultiViews
                             AllowOverride All
                             Require all granted
@@ -51,8 +51,8 @@ write_files:
     -
         content: |
             [wordpress]
-            user = {{users.0.username}}
-            group = {{users.0.username}}
+            user = wp-runtime
+            group = wp-runtime
             listen = /var/run/wordpress.sock
             listen.owner = www-data
             listen.group = www-data
@@ -61,16 +61,14 @@ write_files:
             pm.process_idle_timeout = 10s
             pm.max_requests = 200
             chdir = /
-        path: /etc/php/8.5/fpm/pool.d/wordpress.conf
+        # Activated in runcmd, once the wp-runtime account exists.
+        path: /etc/php/8.5/fpm/pool.d/wordpress.conf.disabled
 runcmd:
-    - sed -i 's/post_max_size \= .M/post_max_size \= 50M/g' /etc/php/8.5/fpm/php.ini
-    - sed -i 's/upload_max_filesize \= .M/upload_max_filesize \= 50M/g' /etc/php/8.5/fpm/php.ini
-    - 'systemctl restart php8.5-fpm'
-    - 'a2enmod rewrite headers expires proxy_fcgi proxy_http'
-    - 'a2ensite wordpress.conf'
-    - 'a2dissite 000-default'
-    - 'systemctl restart apache2'
-    - 'certbot --apache -d {{params.hostname}} {{#params.hostnames}} -d {{name}}{{/params.hostnames}} --agree-tos -m {{params.email}} --no-eff-email --redirect'
+    - 'ufw default deny incoming'
+    - 'ufw allow OpenSSH'
+    - 'ufw allow http'
+    - 'ufw allow https'
+    - 'ufw --force enable'
     - 'echo "postfix postfix/mailname        string  $(hostname --fqdn)" | sudo debconf-set-selections'
     - 'echo "postfix postfix/main_mailer_type        select  Internet Site" | sudo debconf-set-selections'
     - 'echo "postfix postfix/destinations    string  localhost" | sudo debconf-set-selections'
@@ -79,20 +77,42 @@ runcmd:
     - 'echo "postfix postfix/recipient_delim string  +" | sudo debconf-set-selections'
     - 'echo "postfix postfix/protocols       select  all" | sudo debconf-set-selections'
     - 'apt-get install postfix -y'
-    - 'curl -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar'
+    - sed -i 's/post_max_size \= .M/post_max_size \= 50M/g' /etc/php/8.5/fpm/php.ini
+    - sed -i 's/upload_max_filesize \= .M/upload_max_filesize \= 50M/g' /etc/php/8.5/fpm/php.ini
+    # Abort on any error from here on, so that the site is never enabled with
+    # an unfinished WordPress installation or the wrong PHP account.
+    - set -e
+    # PHP runs as a dedicated account without sudo, login shell or home directory.
+    - useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin wp-runtime
+    - mv /etc/php/8.5/fpm/pool.d/wordpress.conf.disabled /etc/php/8.5/fpm/pool.d/wordpress.conf
+    - 'systemctl restart php8.5-fpm'
+    - 'curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar'
     - 'chmod 755 /usr/local/bin/wp'
+    - export WP_CLI_CACHE_DIR=/dev/null
     - PASSWORD=`openssl rand -base64 32`
+    - ADMIN_PASSWORD=`openssl rand -base64 32`
     - mysql -e "create database wordpress;"
     - mysql -e "CREATE USER wordpress@localhost IDENTIFIED BY '$PASSWORD';"
     - mysql -e "GRANT ALL PRIVILEGES ON wordpress.* TO 'wordpress'@'localhost';"
     - mysql -e "FLUSH PRIVILEGES;"
-    - chmod +x /home/{{users.0.username}}
-    - mkdir -p /home/{{users.0.username}}/web/public
-    - chown -R {{users.0.username}}:{{users.0.username}} /home/{{users.0.username}}/web/
-    - 'sudo -u {{users.0.username}} -i -- wp core download --path=/home/{{users.0.username}}/web/public/ --quiet'
-    - sudo -u {{users.0.username}} -i -- wp config create --path=/home/{{users.0.username}}/web/public/ --dbprefix=glesys_ --dbname=wordpress --dbuser=wordpress --dbpass="$PASSWORD"
-    - 'ufw default deny incoming'
-    - 'ufw allow OpenSSH'
-    - 'ufw allow http'
-    - 'ufw allow https'
-    - 'ufw --force enable'
+    - install -d -o root -g root -m 755 /var/www/wordpress
+    - install -d -o wp-runtime -g wp-runtime -m 755 /var/www/wordpress/public
+    # runuser rather than sudo, since sudo logs the command line with its passwords.
+    - runuser -u wp-runtime -- wp core download --path=/var/www/wordpress/public --quiet
+    - runuser -u wp-runtime -- wp config create --path=/var/www/wordpress/public --dbprefix=glesys_ --dbname=wordpress --dbuser=wordpress --dbpass="$PASSWORD"
+    - chmod 640 /var/www/wordpress/public/wp-config.php
+    - install -o root -g root -m 600 /dev/null /root/wordpress-credentials.txt
+    - printf 'username=%s\npassword=%s\n' wpadmin "$ADMIN_PASSWORD" > /root/wordpress-credentials.txt
+    - runuser -u wp-runtime -- wp core install --path=/var/www/wordpress/public --url="http://{{params.hostname}}" --title="{{params.hostname}}" --admin_user=wpadmin --admin_password="$ADMIN_PASSWORD" --admin_email="{{params.email}}" --skip-email
+    - runuser -u wp-runtime -- wp core is-installed --path=/var/www/wordpress/public
+    # WordPress is installed, the site can now be made public.
+    - 'a2enmod rewrite headers expires proxy_fcgi proxy_http'
+    - 'a2dissite 000-default'
+    - 'a2ensite wordpress.conf'
+    - 'systemctl restart apache2'
+    # Fails if DNS does not point to the server yet, the site then stays on http.
+    - |
+      if certbot --apache -d {{params.hostname}} {{#params.hostnames}} -d {{name}}{{/params.hostnames}} --agree-tos -m {{params.email}} --no-eff-email --redirect; then
+        runuser -u wp-runtime -- wp option update home "https://{{params.hostname}}" --path=/var/www/wordpress/public
+        runuser -u wp-runtime -- wp option update siteurl "https://{{params.hostname}}" --path=/var/www/wordpress/public
+      fi
